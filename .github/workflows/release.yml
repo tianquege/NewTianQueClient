@@ -216,7 +216,7 @@ jobs:
           $issRendered = $issTemplate `
             -replace '\{\{APP_ID\}\}', '{{9A3D6E41-5C82-4F19-B7E0-82A1F4C9D302}' `
             -replace '\{\{APP_VERSION\}\}', $cleanVer `
-            -replace '\{\{DISPLAY_NAME\}\}', '天阙加速' `
+            -replace '\{\{DISPLAY_NAME\}\}', '天阙加速 Pro' `
             -replace '\{\{PUBLISHER_NAME\}\}', 'TianQue Network' `
             -replace '\{\{PUBLISHER_URL\}\}', 'https://www.tianque.cc' `
             -replace '\{\{INSTALL_DIR_NAME\}\}', '{autopf}\TianQueNet' `
