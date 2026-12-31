@@ -1,0 +1,326 @@
+name: TianQue Public Release Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '私有源码主仓库分支或 Tag（默认 main）'
+        required: true
+        default: 'main'
+      version:
+        description: '发布版本号（如 v1.0.0）'
+        required: true
+        default: 'v1.0.0'
+      platforms:
+        description: '编译目标（all / android / windows / macos / linux）'
+        required: true
+        default: 'all'
+
+permissions:
+  contents: write
+
+env:
+  PRIVATE_REPO: 'wxfyes/TianQueClash'
+  FLUTTER_VERSION: '3.50.3'
+  GO_VERSION: '1.27.3'
+  NDK_VERSION: 'r28c'
+  CA_BUNDLE: 'cacert-2026-09-25.pem'
+
+jobs:
+  build-android:
+    if: inputs.platforms == 'all' || inputs.platforms == 'android'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Private Source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          submodules: recursive
+
+      - name: Apply Release Version
+        run: |
+          ver="${{ inputs.version }}"
+          clean_ver="${ver#v}"
+          build_num="$(date -u +%Y%m%d%H)"
+          sed -i "s/^version: .*/version: ${clean_ver}+${build_num}/" pubspec.yaml
+
+      - name: Fetch CA Bundle
+        run: |
+          mkdir -p concord/assets
+          curl -fsSL --retry 3 -o concord/assets/ca-certificates.crt "https://curl.se/ca/$CA_BUNDLE"
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup NDK
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          add-to-path: true
+          link-to-sdk: true
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Setup Rust Android Targets
+        run: |
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Configure Android Signing
+        if: secrets.KEYSTORE_BASE64 != ''
+        run: |
+          printf '%s' "${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > android/app/keystore.jks
+          chmod 600 android/app/keystore.jks
+          printf 'storePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+            "${{ secrets.KEYSTORE_PASSWORD }}" \
+            "${{ secrets.KEY_ALIAS }}" \
+            "${{ secrets.KEY_PASSWORD }}" >> android/local.properties
+
+      - name: Build Android Split APKs
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          flutter pub get
+          flutter build apk --release --split-per-abi
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "dist/TianQue-${{ inputs.version }}-android-arm64.apk"
+          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk "dist/TianQue-${{ inputs.version }}-android-armv7a.apk"
+
+      - name: Upload Android Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: dist/*.apk
+
+  build-windows:
+    if: inputs.platforms == 'all' || inputs.platforms == 'windows'
+    runs-on: windows-2022
+    steps:
+      - name: Enable Git Long Paths
+        run: git config --global core.longpaths true
+
+      - name: Checkout Private Source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          submodules: recursive
+
+      - name: Apply Release Version
+        shell: bash
+        run: |
+          ver="${{ inputs.version }}"
+          clean_ver="${ver#v}"
+          build_num="$(date -u +%Y%m%d%H)"
+          sed -i "s/^version: .*/version: ${clean_ver}+${build_num}/" pubspec.yaml
+
+      - name: Fetch CA Bundle
+        shell: bash
+        run: |
+          mkdir -p concord/assets
+          curl -fsSL --retry 3 -o concord/assets/ca-certificates.crt "https://curl.se/ca/$CA_BUNDLE"
+
+      - name: Install NASM & LLVM
+        shell: bash
+        run: |
+          choco install nasm llvm --no-progress -y > /dev/null
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+          echo 'C:\Program Files\LLVM\bin' >> "$GITHUB_PATH"
+          echo 'LIBCLANG_PATH=C:\Program Files\LLVM\bin' >> "$GITHUB_ENV"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Build Windows Release Zip
+        shell: pwsh
+        run: |
+          flutter pub get
+          flutter build windows --release
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "dist\TianQue-${{ inputs.version }}-windows-x64.zip" -Force
+
+      - name: Upload Windows Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/*.zip
+
+  build-macos:
+    if: inputs.platforms == 'all' || inputs.platforms == 'macos'
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            xcode_arch: arm64
+            rust_target: aarch64-apple-darwin
+          - arch: amd64
+            xcode_arch: x86_64
+            rust_target: x86_64-apple-darwin
+    steps:
+      - name: Checkout Private Source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          submodules: recursive
+
+      - name: Apply Release Version
+        run: |
+          ver="${{ inputs.version }}"
+          clean_ver="${ver#v}"
+          build_num="$(date -u +%Y%m%d%H)"
+          sed -i '' "s/^version: .*/version: ${clean_ver}+${build_num}/" pubspec.yaml
+
+      - name: Setup Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode_26.3.app || sudo xcode-select -s /Applications/Xcode_26.2.app || true
+          xcodebuild -version
+
+      - name: Fetch CA Bundle
+        run: |
+          mkdir -p concord/assets
+          curl -fsSL --retry 3 -o concord/assets/ca-certificates.crt "https://curl.se/ca/$CA_BUNDLE"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Setup Rust macOS Target
+        run: rustup target add ${{ matrix.rust_target }}
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Disable Impeller on Intel macOS
+        if: matrix.arch == 'amd64'
+        run: plutil -replace FLTEnableImpeller -bool NO macos/Runner/Info.plist
+
+      - name: Pin Target Architecture for Release Build
+        run: |
+          printf 'ARCHS = %s\n' "${{ matrix.xcode_arch }}" >> macos/Runner/Configs/Release.xcconfig
+
+      - name: Build macOS App & DMG
+        run: |
+          flutter pub get
+          flutter build macos --release
+          mkdir -p dist dmg_stage
+          APP_PATH="$(find build/macos/Build/Products/Release -maxdepth 1 -name '*.app' | head -n 1)"
+          cp -R "$APP_PATH" dmg_stage/
+          ln -s /Applications dmg_stage/Applications
+          hdiutil create -volname "天阙加速 ${{ inputs.version }}" \
+            -srcfolder dmg_stage \
+            -ov -format UDZO \
+            "dist/TianQue-${{ inputs.version }}-macos-${{ matrix.arch }}.dmg"
+
+      - name: Upload macOS Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: dist/*.dmg
+
+  build-linux:
+    if: inputs.platforms == 'all' || inputs.platforms == 'linux'
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout Private Source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.PRIVATE_REPO }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          submodules: recursive
+
+      - name: Apply Release Version
+        run: |
+          ver="${{ inputs.version }}"
+          clean_ver="${ver#v}"
+          build_num="$(date -u +%Y%m%d%H)"
+          sed -i "s/^version: .*/version: ${clean_ver}+${build_num}/" pubspec.yaml
+
+      - name: Install Linux Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libgtk-3-dev libsecret-1-dev clang cmake pkg-config
+
+      - name: Fetch CA Bundle
+        run: |
+          mkdir -p concord/assets
+          curl -fsSL --retry 3 -o concord/assets/ca-certificates.crt "https://curl.se/ca/$CA_BUNDLE"
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Build Linux Release Archive
+        run: |
+          flutter pub get
+          flutter build linux --release
+          mkdir -p dist
+          tar -czf "dist/TianQue-${{ inputs.version }}-linux-amd64.tar.gz" \
+            -C build/linux/x64/release/bundle .
+
+      - name: Upload Linux Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-amd64
+          path: dist/*.tar.gz
+
+  publish-release:
+    needs: [build-android, build-windows, build-macos, build-linux]
+    if: always() && (needs.build-android.result == 'success' || needs.build-windows.result == 'success' || needs.build-macos.result == 'success' || needs.build-linux.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.version }}
+          name: "天阙加速 ${{ inputs.version }}"
+          files: release-files/*
+          generate_release_notes: true
